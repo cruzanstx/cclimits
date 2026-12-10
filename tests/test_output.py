@@ -212,6 +212,105 @@ class TestPrintSection:
         assert "Tightest:  65% remaining" in captured.out
         assert captured.out.index("claude-opus-4-5-thinking") < captured.out.index("gemini-3-pro")
 
+    def test_antigravity_grouped_and_unknown_window_refresh_labels(self, capsys):
+        """Detailed Antigravity view distinguishes 5h refresh, weekly reset, and unknown-window per-model timing."""
+        data = {
+            "status": "ok",
+            "project_id": "test-project",
+            "subscription_tier": "free-tier",
+            "quota_groups": [
+                {
+                    "name": "Gemini Models",
+                    "short_name": "Gemini",
+                    "description": "Gemini Flash, Gemini Pro",
+                    "buckets": {
+                        "5h": {"used_pct": 12.2, "remaining_pct": 87.8, "resets_in": "1h 42m"},
+                        "weekly": {"used_pct": 2.2, "remaining_pct": 97.8, "resets_in": "4d 5h"},
+                    },
+                },
+                {
+                    "name": "Experimental Pool",
+                    "short_name": "EP",
+                    "buckets": {
+                        "unknown": {"used_pct": 15.0, "remaining_pct": 85.0, "resets_in": "2h 10m"},
+                    },
+                },
+            ],
+            "summary": {
+                "model_count": 2,
+                "min_remaining_pct": 85,
+                "avg_remaining_pct": 88,
+                "next_reset_in": "1h 42m",
+            },
+            "models": [
+                {"name": "gemini-3-pro", "remaining_pct": 85, "reset_time": "2099-01-01T03:00:00Z"},
+            ],
+        }
+
+        print_section("Google Antigravity", data)
+        out = capsys.readouterr().out
+
+        assert "5h: 12.2% used / 87.8% remaining (refreshes in 1h 42m)" in out
+        assert "weekly: 2.2% used / 97.8% remaining (resets in 4d 5h)" in out
+        assert "quota (window unknown): 15% used / 85% remaining (refreshes in 2h 10m)" in out
+        assert "Earliest refresh: 1h 42m (per-model, window unknown)" in out
+        assert "Next Refresh" in out
+
+    def test_synthetic_detailed_regeneration_and_legacy_subscription(self, capsys):
+        """Detailed Synthetic view shows percent used, incremental regen, and neutral subscription label."""
+        data = {
+            "status": "ok",
+            "subscription": {
+                "limit": 500,
+                "used": 0,
+                "remaining": 500,
+                "percentage": 0,
+                "resets_in": "3h 4m",
+            },
+            "weekly_credits": {
+                "percent_remaining": 55,
+                "percent_used": 45,
+                "next_regen_percent": 2,
+                "next_regen_in": "22m",
+            },
+        }
+
+        print_section("Synthetic.new", data)
+        out = capsys.readouterr().out
+
+        assert "Subscription:" in out
+        assert "Daily" not in out
+        assert "Used:       45%" in out
+        assert "Remaining:  55%" in out
+        assert "Next regen: +2% in 22m (capped at 100%)" in out
+
+    def test_synthetic_detailed_legacy_credits_and_missing_timing(self, capsys):
+        """Detailed Synthetic view handles legacy credit strings and missing regen timing."""
+        legacy = {
+            "status": "ok",
+            "weekly_credits": {
+                "percent_remaining": 80,
+                "percent_used": 20,
+                "max_credits": "$72.00",
+                "remaining_credits": "$57.60",
+                "next_regen_credits": "$1.44",
+                "next_regen_in": "2h 53m",
+            },
+        }
+        print_section("Synthetic.new", legacy)
+        out_legacy = capsys.readouterr().out
+        assert "Remaining:  $57.60 / $72.00 (80%)" in out_legacy
+        assert "Next regen: +$1.44 in 2h 53m" in out_legacy
+
+        no_timing = {
+            "status": "ok",
+            "weekly_credits": {"percent_remaining": 100, "percent_used": 0},
+        }
+        print_section("Synthetic.new", no_timing)
+        out_no_timing = capsys.readouterr().out
+        assert "Used:       0%" in out_no_timing
+        assert "Next regen:" not in out_no_timing
+
     def test_error_message(self, capsys):
         """Test printing error message."""
         data = {
@@ -668,12 +767,12 @@ class TestOnelineResets:
             "zai": {"status": "ok", "token_quota": {"percentage": 30.0, "resets_in": "1h 5m"}},
             "synthetic": {"status": "ok",
                           "rolling_5h": {"percentage": 10, "next_tick_in": "45m"},
-                          "weekly_credits": {"percent_used": 20, "next_regen_in": "3d 2h"}},
+                          "weekly_credits": {"percent_used": 20, "next_regen_percent": 2, "next_regen_in": "22m"}},
         }
         print_oneline(results, "both", show_resets=True)
         out = capsys.readouterr().out
         assert "Z.AI" in out and "↻1h5m" in out
-        assert "Synthetic" in out and "↻45m/3d2h" in out
+        assert "Synthetic: 10%/20% ✅ ↻45m (+2% in 22m)" in out
 
     def test_zai_both_mode_includes_mcp_reset(self, capsys):
         results = {"zai": {
@@ -684,6 +783,122 @@ class TestOnelineResets:
         print_oneline(results, "both", show_resets=True)
         out = capsys.readouterr().out
         assert "Z.AI: 30.0%/25%" in out and "↻1h5m/6d1h" in out
+
+
+class TestSyntheticAndAntigravityWindowSemantics:
+    """Regression tests for Synthetic regeneration semantics and Antigravity known/unknown windows."""
+
+    def test_synthetic_weekly_only_all_windows_and_resets(self, capsys):
+        """Weekly-only Synthetic renders 45% (7d) across 5h/7d/both and (+2% in 22m) with --resets."""
+        results = {
+            "synthetic": {
+                "status": "ok",
+                "subscription": {"limit": 500, "used": 0, "remaining": 500, "percentage": 0, "resets_in": "3h 4m"},
+                "rolling_5h": {"limit": 0, "used": 0, "remaining": 0, "percentage": 0},
+                "weekly_credits": {
+                    "percent_remaining": 55,
+                    "percent_used": 45,
+                    "next_regen_percent": 2,
+                    "next_regen_in": "22m",
+                },
+            }
+        }
+        for win in ("5h", "7d", "both"):
+            print_oneline(results, win, show_resets=False)
+            out_plain = capsys.readouterr().out.strip()
+            assert out_plain == "Synthetic: 45% (7d) ✅"
+
+            print_oneline(results, win, show_resets=True)
+            out_resets = capsys.readouterr().out.strip()
+            assert out_resets == "Synthetic: 45% (7d) ✅ (+2% in 22m)"
+            assert "↻" not in out_resets
+
+        print_oneline(results, "5h", use_color=True, show_resets=True)
+        out_color = capsys.readouterr().out.strip()
+        assert "(7d) (+2% in 22m)" in out_color
+
+    def test_synthetic_rolling_only_graceful_fallback(self, capsys):
+        """Legacy rolling-only Synthetic degrades to (5h) in all window modes."""
+        results = {
+            "synthetic": {
+                "status": "ok",
+                "rolling_5h": {"limit": 1500, "used": 225, "remaining": 1275, "percentage": 15, "next_tick_in": "45m"},
+            }
+        }
+        for win in ("5h", "7d", "both"):
+            print_oneline(results, win, show_resets=True)
+            assert capsys.readouterr().out.strip() == "Synthetic: 15% (5h) ✅ ↻45m"
+
+    def test_synthetic_regen_increment_variants_and_missing_timing(self, capsys):
+        """Synthetic uses API-provided increment (%, $ credits, or generic regen) and omits missing/zero timing."""
+        # Fractional percent increment
+        print_oneline({"synthetic": {"status": "ok", "weekly_credits": {
+            "percent_used": 33, "next_regen_percent": 2.5, "next_regen_in": "2h 17m",
+        }}}, "7d", show_resets=True)
+        assert capsys.readouterr().out.strip() == "Synthetic: 33% (7d) ✅ (+2.5% in 2h17m)"
+
+        # Legacy dollar increment
+        print_oneline({"synthetic": {"status": "ok", "weekly_credits": {
+            "percent_used": 20, "next_regen_credits": "$1.44", "next_regen_in": "2h 53m",
+        }}}, "7d", show_resets=True)
+        assert capsys.readouterr().out.strip() == "Synthetic: 20% (7d) ✅ (+$1.44 in 2h53m)"
+
+        # Timing without increment field: describes regen, never claims full reset ↻ or invented +2%
+        print_oneline({"synthetic": {"status": "ok", "weekly_credits": {
+            "percent_used": 20, "next_regen_in": "3d 2h",
+        }}}, "7d", show_resets=True)
+        out_no_inc = capsys.readouterr().out.strip()
+        assert out_no_inc == "Synthetic: 20% (7d) ✅ (regen in 3d2h)"
+        assert "↻" not in out_no_inc
+
+        # Missing timing or zero regen increment omits suffix
+        for wc in (
+            {"percent_used": 0},
+            {"percent_used": 100, "next_regen_percent": 0, "next_regen_in": "22m"},
+        ):
+            print_oneline({"synthetic": {"status": "ok", "weekly_credits": wc}}, "5h", show_resets=True)
+            out_none = capsys.readouterr().out.strip()
+            assert "in 22m" not in out_none and "↻" not in out_none
+
+        # Subscription counter alone never masquerades as 5h or 7d quota
+        print_oneline({"synthetic": {"status": "ok", "subscription": {
+            "limit": 500, "used": 0, "remaining": 500, "percentage": 0,
+        }}}, "5h")
+        assert capsys.readouterr().out.strip() == ""
+
+    def test_antigravity_known_vs_unknown_window_semantics(self, capsys):
+        """Known group buckets show (5h)/(7d); unlabeled groups and per-model fallback stay unknown-window."""
+        # Known 7d window selection on grouped buckets
+        grouped_known = {"antigravity": {"status": "ok", "quota_groups": [
+            {"name": "Gemini Models", "short_name": "Gemini",
+             "buckets": {"5h": {"used_pct": 1.0, "remaining_pct": 99.0, "resets_in": "2h 10m"},
+                         "weekly": {"used_pct": 14.5, "remaining_pct": 85.5, "resets_in": "5d 3h"}}},
+        ]}}
+        print_oneline(grouped_known, "7d", show_resets=True)
+        assert capsys.readouterr().out.strip() == "Antigravity Gemini: 14.5% (7d) ✅ ↻5d3h"
+
+        # Unlabeled group bucket: no (5h) or (7d) tag invented
+        grouped_unknown = {"antigravity": {"status": "ok", "quota_groups": [
+            {"name": "Gemini Models", "short_name": "Gemini",
+             "buckets": {"unknown": {"used_pct": 12.0, "remaining_pct": 88.0, "resets_in": "1h 42m"}}},
+        ]}}
+        for win in ("5h", "7d", "both"):
+            print_oneline(grouped_unknown, win, show_resets=True)
+            out = capsys.readouterr().out.strip()
+            assert out == "Antigravity Gemini: 12% ✅ ↻1h42m"
+            assert "(5h)" not in out and "(7d)" not in out
+
+        # Per-model fallback (even with free-tier or ultra subscription_tier): stays unknown-window across modes
+        fallback = {"antigravity": {
+            "status": "ok",
+            "subscription_tier": "free-tier",
+            "summary": {"model_count": 12, "min_remaining_pct": 80, "avg_remaining_pct": 95, "next_reset_in": "2h 5m"},
+        }}
+        for win in ("5h", "7d", "both"):
+            print_oneline(fallback, win, show_resets=True)
+            out = capsys.readouterr().out.strip()
+            assert out == "Antigravity: 20% (12 models) ✅ ↻2h5m"
+            assert "(5h)" not in out and "(7d)" not in out
 
 
 class TestOnelineCacheAge:

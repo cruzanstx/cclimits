@@ -3,6 +3,7 @@ Tests for API usage functions (mock both credentials and HTTP).
 """
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch, MagicMock, call
 import pytest
@@ -14,7 +15,9 @@ from cclimits import (
     get_antigravity_credentials,
     get_antigravity_usage,
     _normalize_antigravity_models,
+    _normalize_antigravity_groups,
     _earliest_antigravity_reset,
+    get_synthetic_usage,
     get_zai_usage,
     zai_quota_rate,
     _is_transient_error,
@@ -455,6 +458,181 @@ class TestGetAntigravityUsage:
         assert creds["source"] == "file"
         assert creds["access_token"] == "ya29.test-access"
         assert creds["refresh_token"] == "1//test-refresh"
+
+    @patch('cclimits.get_antigravity_credentials')
+    @patch('cclimits.http_post')
+    def test_unlabeled_group_buckets_stay_unknown_window(self, mock_post, mock_creds):
+        """Unlabeled group buckets must never fabricate a '5h' or 'weekly' window."""
+        raw_groups = _normalize_antigravity_groups({
+            "groups": [{
+                "displayName": "Gemini Models",
+                "buckets": [{"bucketId": "gemini-pool", "remainingFraction": 0.88,
+                             "resetTime": "2099-01-01T04:00:00Z"}],
+            }]
+        })
+        assert raw_groups[0]["buckets"] == {}
+        assert len(raw_groups[0]["unlabeled_buckets"]) == 1
+
+        mock_creds.return_value = {"access_token": "test-token", "source": "env"}
+        mock_post.side_effect = [
+            (200, {
+                "cloudaicompanionProject": {"id": "test-project"},
+                "currentTier": {"id": "free-tier"},
+                "paidTier": {"id": "g1-ultra-tier"},
+            }),
+            (200, {
+                "models": {
+                    "gemini-3-pro": {"quotaInfo": {"remainingFraction": 0.88, "resetTime": "2099-01-01T04:00:00Z"}},
+                }
+            }),
+            (200, {
+                "groups": [{
+                    "displayName": "Gemini Models",
+                    "buckets": [{"bucketId": "gemini-pool", "remainingFraction": 0.88,
+                                 "resetTime": "2099-01-01T04:00:00Z"}],
+                }]
+            }),
+        ]
+
+        result = get_antigravity_usage()
+        assert result["subscription_tier"] == "g1-ultra-tier"
+        buckets = result["quota_groups"][0]["buckets"]
+        assert "5h" not in buckets
+        assert "weekly" not in buckets
+        assert buckets["unknown"]["used_pct"] == 12.0
+        assert buckets["unknown"]["remaining_pct"] == 88.0
+
+
+class TestGetSyntheticUsage:
+    """Tests for get_synthetic_usage() across current and legacy /v2/quotas shapes."""
+
+    FROZEN_NOW = datetime(2099, 1, 1, 1, 55, 3, tzinfo=timezone.utc)
+
+    @patch('cclimits.get_synthetic_credentials', return_value="syn_test_key")
+    @patch('cclimits.http_get')
+    def test_current_plan_weekly_limit_payload(self, mock_get, _mock_creds):
+        """Current /v2/quotas payload parses fractional planWeeklyLimit, regen increment, and neutral subscription."""
+        mock_get.return_value = (200, {
+            "subscription": {"limit": 500, "requests": 0, "renewsAt": "2099-01-01T05:00:00Z"},
+            "search": {"hourly": {"limit": 250, "requests": 0}},
+            "planWeeklyLimit": {
+                "nextRegenAt": "2099-01-01T02:17:03Z",
+                "percentRemaining": 54.93829110509698,
+                "nextRegenPercent": 2,
+            },
+        })
+
+        result = get_synthetic_usage(now=self.FROZEN_NOW)
+
+        assert result["status"] == "ok"
+        assert "daily_subscription" not in result
+        assert "rolling_5h" not in result
+        assert result["subscription"] == {
+            "limit": 500,
+            "used": 0,
+            "remaining": 500,
+            "percentage": 0,
+            "renews_at": "2099-01-01T05:00:00Z",
+            "resets_in": "3h 4m",
+        }
+        assert result["search_hourly"] == {
+            "limit": 250,
+            "used": 0,
+            "remaining": 250,
+            "percentage": 0,
+        }
+        assert result["weekly_credits"] == {
+            "percent_remaining": 55,
+            "percent_used": 45,
+            "next_regen_percent": 2,
+            "next_regen_at": "2099-01-01T02:17:03Z",
+            "next_regen_in": "22m",
+        }
+
+    @patch('cclimits.get_synthetic_credentials', return_value="syn_test_key")
+    @patch('cclimits.http_get')
+    def test_legacy_weekly_token_limit_and_rolling_5h(self, mock_get, _mock_creds):
+        """Legacy weeklyTokenLimit and rollingFiveHourLimit remain supported."""
+        mock_get.return_value = (200, {
+            "rollingFiveHourLimit": {
+                "max": 1500,
+                "remaining": 1350,
+                "limited": False,
+                "nextTickAt": "2099-01-01T02:40:03Z",
+            },
+            "weeklyTokenLimit": {
+                "percentRemaining": 80,
+                "maxCredits": "$72.00",
+                "remainingCredits": "$57.60",
+                "nextRegenCredits": "$1.44",
+                "nextRegenAt": "2099-01-01T04:48:03Z",
+            },
+        })
+
+        result = get_synthetic_usage(now=self.FROZEN_NOW)
+
+        assert result["rolling_5h"] == {
+            "limit": 1500,
+            "used": 150,
+            "remaining": 1350,
+            "percentage": 10,
+            "limited": False,
+            "next_tick_at": "2099-01-01T02:40:03Z",
+            "next_tick_in": "45m",
+        }
+        assert result["weekly_credits"] == {
+            "percent_remaining": 80,
+            "percent_used": 20,
+            "max_credits": "$72.00",
+            "remaining_credits": "$57.60",
+            "next_regen_credits": "$1.44",
+            "next_regen_at": "2099-01-01T04:48:03Z",
+            "next_regen_in": "2h 53m",
+        }
+
+    @patch('cclimits.get_synthetic_credentials', return_value="syn_test_key")
+    @patch('cclimits.http_get')
+    def test_plan_weekly_limit_precedence_and_empty_fallback(self, mock_get, _mock_creds):
+        """planWeeklyLimit wins when valid; empty/missing planWeeklyLimit falls back to weeklyTokenLimit."""
+        mock_get.return_value = (200, {
+            "planWeeklyLimit": {"percentRemaining": 33.2, "nextRegenPercent": 2.5},
+            "weeklyTokenLimit": {"percentRemaining": 100},
+        })
+        res_new = get_synthetic_usage(now=self.FROZEN_NOW)
+        assert res_new["weekly_credits"]["percent_used"] == 67
+        assert res_new["weekly_credits"]["next_regen_percent"] == 2.5
+
+        mock_get.return_value = (200, {
+            "planWeeklyLimit": {},
+            "weeklyTokenLimit": {"percentRemaining": 60.4},
+        })
+        res_fallback = get_synthetic_usage(now=self.FROZEN_NOW)
+        assert res_fallback["weekly_credits"]["percent_used"] == 40
+        assert res_fallback["weekly_credits"]["percent_remaining"] == 60
+
+    @patch('cclimits.get_synthetic_credentials', return_value="syn_test_key")
+    @patch('cclimits.http_get')
+    def test_zero_remaining_zero_buckets_and_missing_timing(self, mock_get, _mock_creds):
+        """0.0% remaining reports 100% used; zero-max disabled buckets do not hide weekly usage."""
+        mock_get.return_value = (200, {
+            "subscription": {"limit": 0, "requests": 0},
+            "rollingFiveHourLimit": {"max": 0, "remaining": 0},
+            "planWeeklyLimit": {"percentRemaining": 0.0},
+        })
+
+        result = get_synthetic_usage(now=self.FROZEN_NOW)
+
+        assert "subscription" not in result
+        assert "rolling_5h" not in result
+        assert result["weekly_credits"] == {
+            "percent_remaining": 0,
+            "percent_used": 100,
+        }
+
+    @patch('cclimits.get_synthetic_credentials', return_value=None)
+    def test_no_credentials(self, _mock_creds):
+        result = get_synthetic_usage()
+        assert result["error"] == "No credentials found"
 
 
 class TestGetZaiUsage:

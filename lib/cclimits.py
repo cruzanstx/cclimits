@@ -1908,9 +1908,9 @@ def _normalize_antigravity_groups(data: dict) -> list[dict]:
     """Normalize retrieveUserQuotaSummary groups.
 
     Each group (e.g. Gemini; Claude + GPT) carries explicit 5h and weekly
-    buckets.  Never infer window duration from reset timestamps: a weekly
-    reset can be hours away and a 5h reset can land tomorrow.  Preserve
-    the API's own `window` labels instead.
+    buckets.  Never infer window duration from reset timestamps or account
+    tier: a weekly reset can be hours away, a 5h refresh can land tomorrow,
+    and unlabeled buckets must remain unknown-window.
     """
     groups = []
     for g in (data.get("groups") or []):
@@ -1927,22 +1927,24 @@ def _normalize_antigravity_groups(data: dict) -> list[dict]:
             except (TypeError, ValueError):
                 remaining_pct = 0.0
             remaining_pct = max(0.0, min(100.0, remaining_pct))
+            raw_window = (b.get("window") or "").strip().lower()
+            norm_window = "5h" if raw_window == "5h" else "weekly" if raw_window in ("weekly", "7d") else ""
             bucket = {
                 "id": b.get("bucketId") or b.get("id") or "",
                 "name": b.get("displayName") or b.get("name") or "",
-                "window": b.get("window") or "",
+                "window": norm_window,
                 "remaining_pct": remaining_pct,
                 "reset_time": b.get("resetTime") or b.get("reset_time") or "",
             }
-            if bucket["window"]:
-                window_buckets[bucket["window"]] = bucket
+            if norm_window:
+                window_buckets[norm_window] = bucket
             else:
                 legacy_buckets.append(bucket)
         if window_buckets or legacy_buckets:
             groups.append({
                 "name": g.get("displayName") or g.get("name") or "",
                 "description": g.get("description") or "",
-                "buckets": window_buckets if window_buckets else {"5h": legacy_buckets[0]} if len(legacy_buckets) == 1 else {},
+                "buckets": window_buckets,
                 "unlabeled_buckets": legacy_buckets,
             })
     return groups
@@ -1999,8 +2001,11 @@ def get_antigravity_usage() -> dict:
             last_error = f"{base_url} did not return cloudaicompanionProject"
             continue
 
-        tier = data.get("currentTier") or data.get("paidTier") or {}
-        if isinstance(tier, dict):
+        paid_tier = data.get("paidTier") if isinstance(data.get("paidTier"), dict) else {}
+        tier = data.get("currentTier")
+        if paid_tier.get("id"):
+            subscription_tier = paid_tier["id"]
+        elif isinstance(tier, dict):
             subscription_tier = tier.get("id") or "free"
         elif isinstance(tier, str):
             subscription_tier = tier
@@ -2045,23 +2050,36 @@ def get_antigravity_usage() -> dict:
         summary_status, summary_data = http_post(
             f"{base_url}/v1internal:retrieveUserQuotaSummary", summary_headers, {"project": project_id})
         if 200 <= summary_status < 300 and isinstance(summary_data, dict):
-            result["quota_groups"] = [
-                {
-                    "name": gl["name"],
-                    "short_name": _antigravity_group_short_name(gl["name"]),
-                    "description": gl["description"],
-                    "buckets": {
-                        win: {
-                            "used_pct": round(100 - b["remaining_pct"], 1),
-                            "remaining_pct": round(b["remaining_pct"], 1),
-                            "reset_time": b["reset_time"],
-                            "resets_in": format_reset_time(b["reset_time"]) if b["reset_time"] else "",
-                        }
-                        for win, b in gl["buckets"].items() if win == "5h" or win == "weekly"
-                    },
+            quota_groups = []
+            for gl in _normalize_antigravity_groups(summary_data):
+                group_buckets = {
+                    win: {
+                        "used_pct": round(100 - b["remaining_pct"], 1),
+                        "remaining_pct": round(b["remaining_pct"], 1),
+                        "reset_time": b["reset_time"],
+                        "resets_in": format_reset_time(b["reset_time"]) if b["reset_time"] else "",
+                    }
+                    for win, b in gl["buckets"].items() if win in ("5h", "weekly")
                 }
-                for gl in _normalize_antigravity_groups(summary_data)
-            ]
+                if not group_buckets and gl["unlabeled_buckets"]:
+                    tightest = min(
+                        gl["unlabeled_buckets"],
+                        key=lambda b: (b["remaining_pct"], b["reset_time"] or "~"),
+                    )
+                    group_buckets["unknown"] = {
+                        "used_pct": round(100 - tightest["remaining_pct"], 1),
+                        "remaining_pct": round(tightest["remaining_pct"], 1),
+                        "reset_time": tightest["reset_time"],
+                        "resets_in": format_reset_time(tightest["reset_time"]) if tightest["reset_time"] else "",
+                    }
+                if group_buckets:
+                    quota_groups.append({
+                        "name": gl["name"],
+                        "short_name": _antigravity_group_short_name(gl["name"]),
+                        "description": gl["description"],
+                        "buckets": group_buckets,
+                    })
+            result["quota_groups"] = quota_groups
         elif summary_status >= 400:
             result["quota_groups_error"] = f"retrieveUserQuotaSummary returned {summary_status}: {summary_data}"
         if creds.get("source"):
@@ -2083,17 +2101,26 @@ def get_synthetic_credentials() -> str | None:
     return None
 
 
-def _format_resets_in(iso_ts: str) -> str | None:
-    """Format an ISO-8601 'Z' timestamp as 'Xd Yh' / 'Xh Ym' delta from now (UTC)."""
+def _format_resets_in(iso_ts: str, now: datetime | None = None) -> str | None:
+    """Format an ISO-8601 timestamp as 'Xd Yh' / 'Xh Ym' / 'Ym' delta from *now* (UTC)."""
     if not iso_ts:
         return None
     try:
-        s = iso_ts.rstrip("Z")
-        # strip subsecond precision so Python 3.9's fromisoformat is happy
+        s = str(iso_ts).strip()
+        if s.endswith(("Z", "z")):
+            s = s[:-1] + "+00:00"
+        # Strip subsecond precision so Python 3.9's fromisoformat handles any digit count
         if "." in s:
-            s = s.split(".")[0]
-        target = datetime.fromisoformat(s).replace(tzinfo=timezone.utc)
-        delta_secs = int((target - datetime.now(timezone.utc)).total_seconds())
+            head, tail = s.split(".", 1)
+            tz_pos = next((i for i, ch in enumerate(tail) if ch in "+-"), len(tail))
+            s = head + tail[tz_pos:]
+        target = datetime.fromisoformat(s)
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=timezone.utc)
+        ref = now if now is not None else datetime.now(timezone.utc)
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=timezone.utc)
+        delta_secs = int((target - ref).total_seconds())
         if delta_secs <= 0:
             return None
         if delta_secs >= 86400:
@@ -2102,13 +2129,15 @@ def _format_resets_in(iso_ts: str) -> str | None:
             return f"{days}d {hours}h"
         hours, remainder = divmod(delta_secs, 3600)
         minutes = remainder // 60
-        return f"{hours}h {minutes}m"
+        if hours > 0:
+            return f"{hours}h {minutes}m"
+        return f"{minutes}m"
     except Exception:
         return None
 
 
-def get_synthetic_usage() -> dict:
-    """Fetch Synthetic.new subscription / rolling-5h / weekly-credit quotas."""
+def get_synthetic_usage(now: datetime | None = None) -> dict:
+    """Fetch Synthetic.new weekly-credit (and legacy rolling-5h / subscription) quotas."""
     api_key = get_synthetic_credentials()
     if not api_key:
         return {
@@ -2129,52 +2158,113 @@ def get_synthetic_usage() -> dict:
 
     result: dict = {"status": "ok"}
 
-    # Daily subscription bucket
+    # Legacy subscription request counter (period not inferred from name; never used as 5h/daily quota)
     sub = data.get("subscription") or {}
     if isinstance(sub, dict) and sub.get("limit") is not None:
-        limit = int(sub.get("limit") or 0)
-        used = int(sub.get("requests") or 0)
-        remaining = max(0, limit - used)
-        pct = int(round((used / limit) * 100)) if limit > 0 else 0
-        result["daily_subscription"] = {
-            "limit": limit,
-            "used": used,
-            "remaining": remaining,
-            "percentage": pct,
-        }
-        if resets := _format_resets_in(sub.get("renewsAt", "")):
-            result["daily_subscription"]["resets_in"] = resets
+        try:
+            limit = int(sub.get("limit") or 0)
+            used = max(0, int(sub.get("requests") or 0))
+        except (TypeError, ValueError):
+            limit, used = 0, 0
+        if limit > 0:
+            remaining = max(0, limit - used)
+            pct = int(round((used / limit) * 100))
+            sub_entry: dict = {
+                "limit": limit,
+                "used": used,
+                "remaining": remaining,
+                "percentage": pct,
+            }
+            if renews_at := sub.get("renewsAt"):
+                sub_entry["renews_at"] = str(renews_at)
+                if resets := _format_resets_in(str(renews_at), now=now):
+                    sub_entry["resets_in"] = resets
+            result["subscription"] = sub_entry
 
-    # Rolling 5h bucket
+    # Optional hourly search counter (metadata only; does not drive primary quota display)
+    search_obj = data.get("search")
+    search_hourly = search_obj.get("hourly") if isinstance(search_obj, dict) else None
+    if isinstance(search_hourly, dict) and search_hourly.get("limit") is not None:
+        try:
+            sh_limit = int(search_hourly.get("limit") or 0)
+            sh_used = max(0, int(search_hourly.get("requests") or 0))
+        except (TypeError, ValueError):
+            sh_limit, sh_used = 0, 0
+        if sh_limit > 0:
+            sh_entry: dict = {
+                "limit": sh_limit,
+                "used": sh_used,
+                "remaining": max(0, sh_limit - sh_used),
+                "percentage": int(round((sh_used / sh_limit) * 100)),
+            }
+            if sh_renews := search_hourly.get("renewsAt"):
+                sh_entry["renews_at"] = str(sh_renews)
+                if sh_resets := _format_resets_in(str(sh_renews), now=now):
+                    sh_entry["resets_in"] = sh_resets
+            result["search_hourly"] = sh_entry
+
+    # Legacy rolling 5h bucket (ignore zero-max disabled buckets so they never mask weekly usage)
     r5h = data.get("rollingFiveHourLimit") or {}
     if isinstance(r5h, dict) and r5h.get("max") is not None:
-        limit = int(r5h.get("max") or 0)
-        remaining = int(r5h.get("remaining") or 0)
-        used = max(0, limit - remaining)
-        pct = int(round((used / limit) * 100)) if limit > 0 else 0
-        result["rolling_5h"] = {
-            "limit": limit,
-            "used": used,
-            "remaining": remaining,
-            "percentage": pct,
-            "limited": bool(r5h.get("limited", False)),
-        }
-        if resets := _format_resets_in(r5h.get("nextTickAt", "")):
-            result["rolling_5h"]["next_tick_in"] = resets
+        try:
+            limit = int(r5h.get("max") or 0)
+            raw_rem = r5h.get("remaining")
+            remaining = int(raw_rem) if raw_rem is not None else limit
+        except (TypeError, ValueError):
+            limit, remaining = 0, 0
+        if limit > 0:
+            remaining = max(0, min(limit, remaining))
+            used = max(0, limit - remaining)
+            pct = int(round((used / limit) * 100))
+            r5_entry: dict = {
+                "limit": limit,
+                "used": used,
+                "remaining": remaining,
+                "percentage": pct,
+                "limited": bool(r5h.get("limited", False)),
+            }
+            if next_tick_at := r5h.get("nextTickAt"):
+                r5_entry["next_tick_at"] = str(next_tick_at)
+                if resets := _format_resets_in(str(next_tick_at), now=now):
+                    r5_entry["next_tick_in"] = resets
+            result["rolling_5h"] = r5_entry
 
-    # Weekly credit bucket
-    wk = data.get("weeklyTokenLimit") or {}
-    if isinstance(wk, dict) and wk.get("percentRemaining") is not None:
-        pct_remaining = int(wk.get("percentRemaining") or 0)
-        result["weekly_credits"] = {
-            "percent_remaining": pct_remaining,
-            "percent_used": max(0, 100 - pct_remaining),
-            "max_credits": str(wk.get("maxCredits", "")),
-            "remaining_credits": str(wk.get("remainingCredits", "")),
-            "next_regen_credits": str(wk.get("nextRegenCredits", "")),
+    # Weekly credit pool: current `planWeeklyLimit` preferred, fallback to legacy `weeklyTokenLimit`
+    for wk_key in ("planWeeklyLimit", "weeklyTokenLimit"):
+        cand = data.get(wk_key)
+        if not (isinstance(cand, dict) and cand.get("percentRemaining") is not None):
+            continue
+        try:
+            rem_float = max(0.0, min(100.0, float(cand["percentRemaining"])))
+        except (TypeError, ValueError):
+            continue
+        wc_entry: dict = {
+            "percent_remaining": int(round(rem_float)),
+            "percent_used": int(round(100.0 - rem_float)),
         }
-        if regen := _format_resets_in(wk.get("nextRegenAt", "")):
-            result["weekly_credits"]["next_regen_in"] = regen
+        if cand.get("nextRegenPercent") is not None:
+            try:
+                regen_pct = float(cand["nextRegenPercent"])
+                if regen_pct >= 0:
+                    wc_entry["next_regen_percent"] = (
+                        int(regen_pct) if regen_pct.is_integer() else round(regen_pct, 2)
+                    )
+            except (TypeError, ValueError):
+                pass
+        for api_field, out_field in (
+            ("maxCredits", "max_credits"),
+            ("remainingCredits", "remaining_credits"),
+            ("nextRegenCredits", "next_regen_credits"),
+        ):
+            val = cand.get(api_field)
+            if val not in (None, ""):
+                wc_entry[out_field] = str(val)
+        if next_regen_at := cand.get("nextRegenAt"):
+            wc_entry["next_regen_at"] = str(next_regen_at)
+            if regen := _format_resets_in(str(next_regen_at), now=now):
+                wc_entry["next_regen_in"] = regen
+        result["weekly_credits"] = wc_entry
+        break
 
     result["hint"] = "Dashboard: https://synthetic.new"
     return result
@@ -2460,13 +2550,17 @@ def print_section(name: str, data: dict):
             print(f"\n  {gr.get('name') or 'Models'}:")
             if gr.get("description"):
                 print(f"    {gr['description']}")
-            for win in ("5h", "weekly"):
+            for win, label, verb in (
+                ("5h", "5h", "refreshes in"),
+                ("weekly", "weekly", "resets in"),
+                ("unknown", "quota (window unknown)", "refreshes in"),
+            ):
                 b = (gr.get("buckets") or {}).get(win)
                 if not b:
                     continue
-                print(f"    {win}: {b['used_pct']:g}% used / {b['remaining_pct']:g}% remaining", end="")
+                print(f"    {label}: {b['used_pct']:g}% used / {b['remaining_pct']:g}% remaining", end="")
                 if b.get("resets_in"):
-                    print(f" (resets in {b['resets_in']})", end="")
+                    print(f" ({verb} {b['resets_in']})", end="")
                 print()
         if data.get("quota_groups_error"):
             print(f"  ⚠️  {data['quota_groups_error']}")
@@ -2485,8 +2579,8 @@ def print_section(name: str, data: dict):
         print(f"    Tightest:  {summary.get('min_remaining_pct', 0)}% remaining")
         print(f"    Average:   {summary.get('avg_remaining_pct', 0)}% remaining")
         if "next_reset_in" in summary:
-            print(f"    Next reset: {summary['next_reset_in']}")
-        print(f"\n    {'Model':<32} {'Remaining':>10}  Reset")
+            print(f"    Earliest refresh: {summary['next_reset_in']} (per-model, window unknown)")
+        print(f"\n    {'Model':<32} {'Remaining':>10}  Next Refresh")
         print(f"    {'-'*32} {'-'*10}  {'-'*16}")
         sorted_models = sorted(data["models"], key=lambda item: (item.get("remaining_pct", 0), item.get("name", "")))
         for model in sorted_models[:10]:
@@ -2553,16 +2647,16 @@ def print_section(name: str, data: dict):
         print(f"    API Calls: {wu['calls']:,}")
         print(f"    Tokens:    {wu['tokens']:,}")
 
-    # Synthetic.new (subscription + rolling 5h + weekly credits)
-    if "daily_subscription" in data:
-        ds = data["daily_subscription"]
+    # Synthetic.new (weekly credit pool + legacy rolling 5h / subscription request counter)
+    sub_data = data.get("subscription") or data.get("daily_subscription")
+    if isinstance(sub_data, dict) and sub_data.get("limit"):
         print(f"\n  Subscription:")
-        print(f"    Used:      {ds['used']:,} / {ds['limit']:,} ({ds['percentage']}%)")
-        print(f"    Remaining: {ds['remaining']:,}")
-        if "resets_in" in ds:
-            print(f"    Renews in: {ds['resets_in']}")
+        print(f"    Used:      {sub_data['used']:,} / {sub_data['limit']:,} ({sub_data['percentage']}%)")
+        print(f"    Remaining: {sub_data['remaining']:,}")
+        if "resets_in" in sub_data:
+            print(f"    Renews in: {sub_data['resets_in']}")
 
-    if "rolling_5h" in data:
+    if isinstance(data.get("rolling_5h"), dict) and data["rolling_5h"].get("limit", 1) > 0:
         r5h = data["rolling_5h"]
         print(f"\n  5-Hour Rolling:")
         print(f"    Used:      {r5h['used']:,} / {r5h['limit']:,} ({r5h['percentage']}%)")
@@ -2572,16 +2666,28 @@ def print_section(name: str, data: dict):
         if "next_tick_in" in r5h:
             print(f"    Next tick: {r5h['next_tick_in']}")
 
-    if "weekly_credits" in data:
+    if isinstance(data.get("weekly_credits"), dict):
         wc = data["weekly_credits"]
+        pct_rem = wc.get("percent_remaining", 0)
+        pct_used = wc.get("percent_used", max(0, 100 - int(pct_rem)))
         print(f"\n  Weekly Credits:")
-        print(f"    Remaining: {wc['remaining_credits']} / {wc['max_credits']} ({wc['percent_remaining']}%)")
-        if wc.get("next_regen_credits"):
-            extra = f" (+{wc['next_regen_credits']})"
+        print(f"    Used:       {pct_used}%")
+        if wc.get("remaining_credits") and wc.get("max_credits"):
+            print(f"    Remaining:  {wc['remaining_credits']} / {wc['max_credits']} ({pct_rem}%)")
         else:
-            extra = ""
-        if "next_regen_in" in wc:
-            print(f"    Next regen: {wc['next_regen_in']}{extra}")
+            print(f"    Remaining:  {pct_rem}%")
+        if "next_regen_in" in wc and wc["next_regen_in"] != "N/A":
+            regen_pct = wc.get("next_regen_percent")
+            if isinstance(regen_pct, (int, float)) and not isinstance(regen_pct, bool):
+                if regen_pct > 0:
+                    print(f"    Next regen: +{regen_pct:g}% in {wc['next_regen_in']} (capped at 100%)")
+            elif wc.get("next_regen_credits"):
+                inc = str(wc["next_regen_credits"])
+                if not inc.startswith("+"):
+                    inc = f"+{inc}"
+                print(f"    Next regen: {inc} in {wc['next_regen_in']}")
+            else:
+                print(f"    Next regen: in {wc['next_regen_in']}")
 
     # GitHub Copilot premium requests (monthly)
     if "premium_requests" in data:
@@ -2783,24 +2889,73 @@ def _render_zai(data, window, use_color, show_resets=False):
     return s
 
 
+def _synthetic_regen_suffix(wc: dict) -> str | None:
+    """Format Synthetic weekly next-regeneration hint, e.g. '(+2% in 22m)'.
+
+    Synthetic's weekly pool regenerates incrementally (e.g. +2% every 202m,
+    capped at full) rather than resetting the entire weekly pool at nextRegenAt.
+    """
+    regen_in = wc.get("next_regen_in")
+    if not regen_in or regen_in == "N/A":
+        return None
+    compact_in = str(regen_in).replace(" ", "")
+    if "next_regen_percent" in wc and wc["next_regen_percent"] is not None:
+        regen_pct = wc["next_regen_percent"]
+        if isinstance(regen_pct, (int, float)) and not isinstance(regen_pct, bool):
+            if regen_pct <= 0:
+                return None
+            return f"(+{regen_pct:g}% in {compact_in})"
+    if wc.get("next_regen_credits"):
+        inc = str(wc["next_regen_credits"])
+        if not inc.startswith("+"):
+            inc = f"+{inc}"
+        return f"({inc} in {compact_in})"
+    return f"(regen in {compact_in})"
+
+
 def _render_synthetic(data, window, use_color, show_resets=False):
     if data.get("status") != "ok":
         return None
-    p5 = data.get("rolling_5h", {}).get("percentage")
-    p7 = data.get("weekly_credits", {}).get("percent_used")
-    r5 = data.get("rolling_5h", {}).get("next_tick_in")
-    r7 = data.get("weekly_credits", {}).get("next_regen_in")
+    r5_data = data.get("rolling_5h") if isinstance(data.get("rolling_5h"), dict) else {}
+    if r5_data.get("limit", 1) <= 0:
+        r5_data = {}
+    wc_data = data.get("weekly_credits") if isinstance(data.get("weekly_credits"), dict) else {}
+    p5 = r5_data.get("percentage")
+    p7 = wc_data.get("percent_used")
+    if p7 is None and wc_data.get("percent_remaining") is not None:
+        try:
+            p7 = max(0, min(100, int(round(100.0 - float(wc_data["percent_remaining"])))))
+        except (TypeError, ValueError):
+            p7 = None
+    r5_tick = r5_data.get("next_tick_in")
+
     if window == "both" and p5 is not None and p7 is not None:
-        s, resets = _fmt_both("Synthetic", str(p5), str(p7), use_color), (r5, r7)
-    elif window == "7d" and p7 is not None:
-        s, resets = _fmt_single("Synthetic", f"{p7}% (7d)", float(p7), "", use_color), (r7,)
-    elif p5 is not None:
-        s, resets = _fmt_single("Synthetic", f"{p5}% (5h)", float(p5), "", use_color), (r5,)
-    else:
-        return None
-    if show_resets and (suf := _reset_suffix(*resets)):
-        s += f" {suf}"
-    return s
+        s5 = f"{p5:g}" if isinstance(p5, float) else str(p5)
+        s7 = f"{p7:g}" if isinstance(p7, float) else str(p7)
+        s = _fmt_both("Synthetic", s5, s7, use_color)
+        if show_resets:
+            parts = []
+            if suf5 := _reset_suffix(r5_tick):
+                parts.append(suf5)
+            if suf7 := _synthetic_regen_suffix(wc_data):
+                parts.append(suf7)
+            if parts:
+                s += f" {' '.join(parts)}"
+        return s
+
+    # Single-window or degraded `both`: prefer requested window, gracefully fall back
+    order = [("7d", p7), ("5h", p5)] if window == "7d" else [("5h", p5), ("7d", p7)]
+    for win_label, val in order:
+        if val is None:
+            continue
+        val_str = f"{val:g}" if isinstance(val, float) else str(val)
+        s = _fmt_single("Synthetic", f"{val_str}%", float(val), f"({win_label})", use_color)
+        if show_resets:
+            suf = _synthetic_regen_suffix(wc_data) if win_label == "7d" else _reset_suffix(r5_tick)
+            if suf:
+                s += f" {suf}"
+        return s
+    return None
 
 
 def _render_gemini(data, window, use_color, show_resets=False):
@@ -2837,18 +2992,21 @@ def _antigravity_group_oneline(data, window, use_color, show_resets=False):
     for gr in data["quota_groups"]:
         group_name = gr.get("short_name") or gr.get("name") or "Models"
         buckets = gr.get("buckets") or {}
-        b5, bw = buckets.get("5h"), buckets.get("weekly")
+        b5, bw, bu = buckets.get("5h"), buckets.get("weekly"), buckets.get("unknown")
         if window == "both" and b5 and bw:
             u5, uw = b5["used_pct"], bw["used_pct"]
             s = _fmt_both(f"Antigravity {group_name}", f"{u5:g}", f"{uw:g}", use_color)
             resets = (b5.get("resets_in"), bw.get("resets_in"))
-        else:
+        elif b5 or bw:
             bucket = b5 if (window != "7d" and b5) else (bw if bw else b5)
-            if not bucket:
-                continue
             suffix = "(7d)" if bucket is bw else "(5h)"
             s = _fmt_single(f"Antigravity {group_name}", f"{bucket['used_pct']:g}% {suffix}", bucket["used_pct"], "", use_color)
             resets = (bucket.get("resets_in"),)
+        elif bu:
+            s = _fmt_single(f"Antigravity {group_name}", f"{bu['used_pct']:g}%", bu["used_pct"], "", use_color)
+            resets = (bu.get("resets_in"),)
+        else:
+            continue
         if show_resets and (suf := _reset_suffix(*resets)):
             s += f" {suf}"
         parts.append(s)
@@ -2999,7 +3157,7 @@ Credential Locations (auto-discovered):
   Z.AI       $ZAI_KEY or $ZAI_API_KEY environment variable
   OpenRouter $OPENROUTER_API_KEY environment variable
   Kimi       $MOONSHOT_API_KEY environment variable
-  Antigravity system keyring, or $ANTIGRAVITY_REFRESH_TOKEN
+  Antigravity ~/.gemini/antigravity-cli/antigravity-oauth-token, or $ANTIGRAVITY_REFRESH_TOKEN
   Synthetic  $SYNTHETIC_API_KEY environment variable
   Copilot    ~/.config/github-copilot/apps.json, gh CLI hosts.yml, or $GITHUB_TOKEN
   OpenCode Zen OpenCode auth.json, Pi auth.json, OMP agent.db, or $OPENCODE_API_KEY
@@ -3009,7 +3167,7 @@ Setup (one-time):
   claude           # Login to Claude Code
   codex login      # Login to OpenAI Codex
   gemini           # Login to Gemini CLI
-  antigravity auth login  # Login to Google Antigravity
+  agy -p hello     # Login to Google Antigravity
   export ZAI_KEY=your-key         # Add to ~/.zshrc or ~/.bashrc
   export MOONSHOT_API_KEY=key     # Add to ~/.zshrc or ~/.bashrc
   export SYNTHETIC_API_KEY=key    # Add to ~/.zshrc or ~/.bashrc
@@ -3026,11 +3184,11 @@ Examples:
   cclimits --oneline      # Compact one-liner (5h window)
   cclimits --oneline 7d   # Compact one-liner (7d window)
   cclimits --oneline both # Compact one-liner (5h/7d window)
-  cclimits --oneline both --resets  # One-liner with reset countdowns (↻3h24m/4d12h)
+  cclimits --oneline both --resets  # One-liner with reset/regen timing (↻3h24m/4d12h, +2% in 22m)
 
 Example Output:
-  # One-liner (5h window)
-  Claude: 4.0% (5h) ✅ | Codex: 0% (5h) ✅ | Z.AI: 1% (5h) ✅ | Gemini: ( 3-Flash 7% ✅ ... ) | Kimi: $49.59 ✅ | Antigravity: 65% (8 models) ✅ | Synthetic: 0% (5h) ✅
+  # One-liner (5h window; weekly-only providers gracefully fall back to 7d)
+  Claude: 4.0% (5h) ✅ | Codex: 0% (5h) ✅ | Z.AI: 1% (5h) ✅ | Synthetic: 45% (7d) ✅ | Gemini: ( 3-Flash 7% ✅ ... ) | Kimi: $49.59 ✅ | Antigravity Gemini: 12.2% (5h) ✅ | Antigravity Claude/GPT: 0% (5h) ✅
 """
 
     parser = argparse.ArgumentParser(

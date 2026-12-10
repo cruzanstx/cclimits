@@ -135,6 +135,6 @@ Before publishing:
 3. **Antigravity credentials**: Read from `~/.gemini/antigravity-cli/antigravity-oauth-token` (written by `agy` CLI). Falls back to `ANTIGRAVITY_REFRESH_TOKEN` / `ANTIGRAVITY_ACCESS_TOKEN` if absent
 4. **Z.AI**: 5h shared quota across GLM-4.7, GLM-4.6, GLM-4.5V, GLM-4.5, GLM-4.5-Air, and Visual Analysis
 5. **Codex API key mode**: No quota info (only OAuth has it)
-6. **Synthetic.new**: Reports three buckets — subscription (period requests), rolling 5h tokens, and weekly $ credits. Calls to `/quotas` don't count against any bucket
+6. **Synthetic.new**: Weekly credit limit (`planWeeklyLimit`, incremental regeneration e.g. `+2%` per 202m capped at 100%), with backward-compatible support for legacy `weeklyTokenLimit` / `rollingFiveHourLimit` and neutral `subscription` request counter. Calls to `/quotas` don't count against any bucket
 7. **Copilot**: `copilot_internal/user` is undocumented (it's what the editor plugins use; no supported public API exists). Works with editor OAuth tokens, gh CLI tokens, and classic PATs; a token whose account has no Copilot subscription gets 404/403 → hidden from check-all display (like the Gemini pattern). The check consumes no premium requests
 8. **Windows**: Untested, may have path issues

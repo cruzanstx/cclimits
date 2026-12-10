@@ -88,8 +88,8 @@ Z.AI: 1% (5h) ✅ ⚡3x
 # No emoji mode (--noemoji) - colorizes percentages directly (green/yellow/red)
 Claude: 4.0% (5h) | Codex: 0% (5h) | Z.AI: 1% (5h) | OpenRouter: $47.91 | Antigravity Gemini: 12.2% (5h) | Antigravity Claude/GPT: 0% (5h)
 
-# With reset countdowns (--resets / --timeremaining) - ↻5h-reset/7d-reset
-Claude: 4.0%/10.0% ✅ ↻2h15m/3d17h | Codex: 0%/2% ✅ ↻1h05m/6d23h | Z.AI: 1% (5h) ✅ ↻3h02m | Antigravity Gemini: 12.2%/2.2% ✅ ↻1h42m/4h52m | Antigravity Claude/GPT: 0%/0.3% ✅ ↻4h59m/6d17h
+# With reset/regeneration countdowns (--resets / --timeremaining) - ↻5h-reset/7d-reset; Synthetic shows next incremental regen
+Claude: 4.0%/10.0% ✅ ↻2h15m/3d17h | Codex: 0%/2% ✅ ↻1h05m/6d23h | Z.AI: 1% (5h) ✅ ↻3h02m | Synthetic: 45% (7d) ✅ (+2% in 22m) | Antigravity Gemini: 12.2%/2.2% ✅ ↻1h42m/4h52m | Antigravity Claude/GPT: 0%/0.3% ✅ ↻4h59m/6d17h
 
 # --resets in both mode also shows Z.AI's monthly MCP-tools reset as the second countdown
 Z.AI: 1%/16% ✅ ↻3h28m/5d10h
@@ -188,36 +188,26 @@ Exception: **Gemini** with an expired token or no credentials is hidden from che
   Google Antigravity
 ==================================================
   ✅ Connected
+
+  Gemini Models:
+    Gemini Flash, Gemini Pro
+    5h: 12.2% used / 87.8% remaining (refreshes in 1h 42m)
+    weekly: 2.2% used / 97.8% remaining (resets in 4h 52m)
+
+  Claude and GPT models:
+    Claude Opus, Claude Sonnet, GPT-OSS
+    5h: 0% used / 100% remaining (refreshes in 4h 59m)
+    weekly: 0.3% used / 99.7% remaining (resets in 6d 17h)
   📦 Project: my-cloud-code-project
   📊 Tier: free
 
-  Quota Groups (Gemini and Claude/GPT models draw from separate pools):
-    Antigravity Gemini
-      5-Hour Window:
-        Used:      12.2%
-        Remaining: 87.8%
-        Resets in: 1h 42m
-      7-Day Window:
-        Used:      2.2%
-        Remaining: 97.8%
-        Resets in: 4h 52m
-
-    Antigravity Claude/GPT
-      5-Hour Window:
-        Used:      0.0%
-        Remaining: 100.0%
-        Resets in: 4h 59m
-      7-Day Window:
-        Used:      0.3%
-        Remaining: 99.7%
-        Resets in: 6d 17h
-
-  Model Quotas (per-model detail):
+  Model Quotas:
     Models:    8
     Tightest:  65% remaining
     Average:   83% remaining
+    Earliest refresh: 1h 42m (per-model, window unknown)
 
-    Model                             Remaining  Reset
+    Model                             Remaining  Next Refresh
     -------------------------------- ----------  ----------------
     claude-opus-4-5-thinking               65%  2026-05-30T18:00:00Z
     claude-sonnet-4-6                      71%  2026-05-30T18:00:00Z
@@ -229,18 +219,14 @@ Exception: **Gemini** with an expired token or no credentials is hidden from che
   ✅ Connected
 
   Subscription:
-    Used:      0 / 1,500 (0%)
-    Remaining: 1,500
-    Renews in: 4h 59m
-
-  5-Hour Rolling:
-    Used:      0 / 1,500 (0%)
-    Remaining: 1,500
-    Next tick: 0h 1m
+    Used:      0 / 500 (0%)
+    Remaining: 500
+    Renews in: 3h 4m
 
   Weekly Credits:
-    Remaining: $72.00 / $72.00 (100%)
-    Next regen: 2h 53m (+$1.44)
+    Used:       45%
+    Remaining:  55%
+    Next regen: +2% in 22m (capped at 100%)
 
 ==================================================
   GitHub Copilot

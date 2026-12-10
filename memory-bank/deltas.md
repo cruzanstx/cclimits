@@ -1,5 +1,12 @@
 # Recent Deltas (Last 3-5 Changes)
 
+## 2026-11-11: Synthetic Weekly Regeneration & Antigravity Refresh Semantics
+
+- **Synthetic parsing (`get_synthetic_usage`)**: supports current `planWeeklyLimit` (`percentRemaining` float, `nextRegenAt`, `nextRegenPercent`) with fallback to legacy `weeklyTokenLimit` and `rollingFiveHourLimit`. Preserves raw `next_regen_at`/`next_tick_at`/`renews_at` timestamps and optional `search_hourly` metadata. Zero-limit disabled buckets (`max: 0` / `limit: 0`) are ignored so they never mask weekly usage, and the legacy `subscription` request counter is stored under `subscription` (never inferred as daily or 5h).
+- **Synthetic rendering (`_render_synthetic`, `print_section`)**: weekly-only payloads degrade gracefully across `--oneline` `5h`, `7d`, and `both` (`Synthetic: 45% (7d) ✅`); `--resets` describes the next regeneration increment (`(+2% in 22m)` / `(+$1.44 in 2h53m)` / `(regen in ...)`) rather than claiming a full-pool `↻` reset. Detailed output always shows `Used:` + `Remaining:` and incremental `Next regen:` wording.
+- **Antigravity window & refresh labels**: preserves v1.7.2 grouped per-pool output (`Antigravity Gemini`, `Antigravity Claude/GPT` from `retrieveUserQuotaSummary` on daily-first backend). Unlabeled group buckets and per-model fallback (`fetchAvailableModels`) stay unknown-window (fixed `_normalize_antigravity_groups` fabricating `"5h"` for single unlabeled buckets; never infers window from countdown or `loadCodeAssist` tier). Detailed output distinguishes `5h` (`refreshes in ...`), `weekly` (`resets in ...`), and per-model `Earliest refresh: ... (per-model, window unknown)`.
+- **Tests**: added mocked unit/output regression suites covering `planWeeklyLimit` vs `weeklyTokenLimit`, fractional/zero/full values, disabled buckets, all window modes, `--resets` increments/omissions, and Antigravity known vs unknown windows.
+
 ## 2026-09-03: Zero-Config Claude Quota Discovery (PR #3, external contributor giuliastro)
 
 - **Feature**: Claude quota now works with zero setup — when no OAuth token is found, `get_claude_usage()` falls back to reading Claude Code's own cached usage snapshot from `~/.claude.json` (`cachedUsageUtilization`, written by Claude Code itself). Read-only, never refreshes or exposes credentials. Only snapshots younger than `CLAUDE_LOCAL_USAGE_STALE_SECONDS` (30 min) are accepted; undated/stale snapshots are never presented as live.
