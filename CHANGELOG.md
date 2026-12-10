@@ -2,7 +2,15 @@
 
 All notable changes to cclimits are documented here.
 
-## 1.7.3 — 2026-12-10
+## 1.7.4 — 2026-12-10
+
+### Fixed
+- **CI/Publish runner compatibility for Python 3.9.** Pinned `ubuntu-24.04`
+  for Python 3.9 jobs in CI and Publish workflows (replacing `ubuntu-latest` /
+  Ubuntu 26.04, which lacks prebuilt Python 3.9 binaries) and published the
+  1.7.3 Synthetic/Antigravity fixes to npm.
+
+## 1.7.3 — 2026-12-10 (unpublished)
 
 ### Fixed
 - **Synthetic.new weekly credit quota parsing & regeneration semantics.**
