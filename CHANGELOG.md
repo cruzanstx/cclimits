@@ -2,6 +2,22 @@
 
 All notable changes to cclimits are documented here.
 
+## 1.7.3 — 2026-12-10
+
+### Fixed
+- **Synthetic.new weekly credit quota parsing & regeneration semantics.**
+  Supports the current `planWeeklyLimit` payload (`percentRemaining` float,
+  `nextRegenAt`, `nextRegenPercent`) with fallback to legacy `weeklyTokenLimit`
+  and `rollingFiveHourLimit`. Disabled zero-limit buckets are ignored so they
+  cannot hide weekly usage, and the legacy `subscription` request counter is no
+  longer labeled as daily/5h. `--resets` now renders incremental regeneration
+  (`(+2% in 22m)` / `(+$1.44 in 2h53m)`) instead of a full-pool reset `↻`.
+- **Antigravity tier & unknown-window refresh labels.** Prefers `paidTier` over
+  `currentTier` when reporting the account tier (fixing `free-tier` shown for
+  Ultra accounts), keeps unlabeled group buckets and per-model fallback as
+  unknown-window instead of fabricating `5h`, and distinguishes `5h`
+  (`refreshes in`) vs `weekly` (`resets in`) in detailed output.
+
 ## 1.7.2 — 2026-10-03
 
 ### Fixed
